@@ -43,6 +43,7 @@ import {
 } from './ext_subagent.mjs';
 import {
   buildCodexSpawnSpec,
+  detectCodexCli,
   executeWorkspaceTool,
   normalizeOpenAiBaseUrl,
   parseCodexJsonLine,
@@ -4091,6 +4092,37 @@ test('Scheme A multi-backend: URL safety, Codex CLI spawn/JSONL parser, unified 
   assert.ok(resumeSpec.args.includes('0199a213-81c0-7800-8aa1-bbab2a035a53'));
   assert.ok(!resumeSpec.args.includes('-m'), 'default model must omit -m flag');
 
+  if (process.platform === 'win32' && (process.arch === 'x64' || process.arch === 'arm64')) {
+    const mockNpmRoot = mkdtempSync(join(tmpdir(), 'codex-win-native-'));
+    try {
+      const targetInfo = process.arch === 'arm64'
+        ? { pkg: '@openai/codex-win32-arm64', triple: 'aarch64-pc-windows-msvc' }
+        : { pkg: '@openai/codex-win32-x64', triple: 'x86_64-pc-windows-msvc' };
+      const cmdPath = join(mockNpmRoot, 'codex.cmd');
+      const codexPkgRoot = join(mockNpmRoot, 'node_modules', '@openai', 'codex');
+      const codexJsPath = join(codexPkgRoot, 'bin', 'codex.js');
+      const nativeExePath = join(codexPkgRoot, 'node_modules', ...targetInfo.pkg.split('/'), 'vendor', targetInfo.triple, 'bin', 'codex.exe');
+      mkdirSync(join(codexPkgRoot, 'bin'), { recursive: true });
+      mkdirSync(join(codexPkgRoot, 'node_modules', ...targetInfo.pkg.split('/'), 'vendor', targetInfo.triple, 'bin'), { recursive: true });
+      writeFileSync(cmdPath, '@echo off', 'utf8');
+      writeFileSync(codexJsPath, '// mock wrapper', 'utf8');
+      writeFileSync(nativeExePath, 'MZ', 'utf8');
+
+      const winNativeSpec = buildCodexSpawnSpec({
+        detected: { installed: true, binPath: cmdPath },
+        permissionMode: 'read-only',
+        model: 'default',
+      });
+      assert.equal(winNativeSpec.command, nativeExePath);
+      assert.equal(winNativeSpec.shell, false);
+      assert.equal(winNativeSpec.windowsHide, true);
+      assert.equal(winNativeSpec.env.CODEX_MANAGED_BY_NPM, '1');
+      assert.equal(winNativeSpec.env.CODEX_MANAGED_PACKAGE_ROOT, codexPkgRoot);
+    } finally {
+      rmSync(mockNpmRoot, { recursive: true, force: true });
+    }
+  }
+
   const evThread = parseCodexJsonLine('{"type":"thread.started","thread_id":"thr_123"}');
   assert.equal(evThread?.thread_id, 'thr_123');
   assert.equal(parseCodexJsonLine('not json'), null);
@@ -4345,6 +4377,92 @@ test('Scheme A multi-backend: OpenAI Responses API wire protocol, usage cache me
     assert.equal(blockedRes.circuitOpen, true);
   } finally {
     await new Promise(r => mockOpenAi.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Codex CLI custom provider auth detection & non-fatal item.error warning tolerance', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-codex-warn-'));
+  const codexHome = join(root, 'codex-home');
+  const emptyHome = join(root, 'empty-home');
+  mkdirSync(codexHome, { recursive: true });
+  mkdirSync(emptyHome, { recursive: true });
+
+  // 1. Custom provider in config.toml without auth.json or OPENAI_API_KEY
+  writeFileSync(join(codexHome, 'config.toml'), [
+    'model_provider = "custom"',
+    'model = "custom-codex-model"',
+    '[model_providers.custom]',
+    'requires_openai_auth = false',
+    'experimental_bearer_token = "sk-test-custom-001"',
+  ].join('\n'), 'utf8');
+  writeFileSync(join(emptyHome, 'config.toml'), 'model = "gpt-5.4"\n', 'utf8');
+
+  const customDet = detectCodexCli({ home: root, env: { CODEX_HOME: codexHome } });
+  assert.equal(customDet.hasAuthFile, false);
+  assert.equal(customDet.hasEnvApiKey, false);
+  assert.equal(customDet.hasCustomProviderAuth, true);
+  assert.equal(customDet.authReadyHint, true);
+  assert.equal(customDet.configuredModel, 'custom-codex-model');
+
+  const emptyDet = detectCodexCli({ home: root, env: { CODEX_HOME: emptyHome } });
+  assert.equal(emptyDet.hasCustomProviderAuth, false);
+  assert.equal(emptyDet.authReadyHint, false);
+
+  // 2. Non-fatal item.type="error" config warnings before PONG + exit 0 must succeed; turn.failed must fail
+  const binDir = join(root, 'mock-bin');
+  const npmCodexDir = join(binDir, 'node_modules', '@openai', 'codex', 'bin');
+  mkdirSync(npmCodexDir, { recursive: true });
+  const modeFile = join(root, 'mode.txt');
+  const mockJsPath = join(npmCodexDir, 'codex.js');
+  writeFileSync(mockJsPath, [
+    "import { readFileSync } from 'node:fs';",
+    `const mode = readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();`,
+    "process.stdin.resume();",
+    "process.stdin.on('end', () => {",
+    "  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr_warn_01' }));",
+    "  console.log(JSON.stringify({ type: 'turn.started' }));",
+    "  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'error', message: 'Under-development features enabled: windows_sandbox_service.' } }));",
+    "  if (mode === 'fail') {",
+    "    console.log(JSON.stringify({ type: 'turn.failed', error: { message: '401 Unauthorized' } }));",
+    "    process.exit(1);",
+    "  }",
+    "  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'PONG' } }));",
+    "  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 50, output_tokens: 2 } }));",
+    "});",
+  ].join('\n'), 'utf8');
+  writeFileSync(join(npmCodexDir, 'package.json'), '{"type":"module"}\n', 'utf8');
+
+  let mockBinPath = join(binDir, 'codex.cmd');
+  if (process.platform === 'win32') {
+    writeFileSync(mockBinPath, '@echo off\r\nnode "%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', 'utf8');
+  } else {
+    mockBinPath = join(binDir, 'codex');
+    writeFileSync(mockBinPath, `#!/bin/sh\nexec "${process.execPath}" "${mockJsPath}" "$@"\n`, { encoding: 'utf8', mode: 0o755 });
+  }
+
+  try {
+    const mgr = createExtSubagentManager({ configDir: root });
+    mgr.updateState({
+      moduleEnabled: true,
+      globalEnabled: true,
+      backend: 'codex-cli',
+      dshProvider: 'codex-cli',
+      dshModel: 'default',
+      codexCliPath: mockBinPath,
+    });
+
+    writeFileSync(modeFile, 'warn-ok', 'utf8');
+    const okPing = await mgr.ping({ provider: 'codex-cli', model: 'default' });
+    assert.equal(okPing.ok, true, okPing.error);
+    assert.equal(okPing.reply, 'PONG');
+    assert.equal(okPing.error, '');
+
+    writeFileSync(modeFile, 'fail', 'utf8');
+    const failPing = await mgr.ping({ provider: 'codex-cli', model: 'default' });
+    assert.equal(failPing.ok, false);
+    assert.match(failPing.error, /401 Unauthorized/);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

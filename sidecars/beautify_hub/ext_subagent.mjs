@@ -2625,6 +2625,8 @@ export function createExtSubagentManager({
 
       // Branch B: Official OpenAI Codex CLI (`codex exec --json`)
       if (effBackend === 'codex-cli') {
+        let codexFatalError = '';
+        let codexItemWarning = '';
         try {
           child = spawn(spec.command, spec.args, {
             cwd: resolvedCwd,
@@ -2690,8 +2692,9 @@ export function createExtSubagentManager({
               job.phase = 'responding';
               pushJobEvent(job, 'text', '生成回复', accumulatedText);
             } else if (it.type === 'error' && it.message) {
-              job.error = redactSecrets(String(it.message), allSecretsToRedact());
-              pushJobEvent(job, 'error', 'Codex 报错', job.error);
+              const warnMsg = redactSecrets(String(it.message), allSecretsToRedact());
+              codexItemWarning = warnMsg;
+              pushJobEvent(job, 'stderr', 'Codex 提示', warnMsg);
             }
           } else if (ev.type === 'turn.completed') {
             sawFinal = true;
@@ -2706,7 +2709,8 @@ export function createExtSubagentManager({
             }
           } else if (ev.type === 'turn.failed' || ev.type === 'error') {
             const msg = ev.error?.message || ev.message || 'Codex 执行失败';
-            job.error = redactSecrets(String(msg), allSecretsToRedact());
+            codexFatalError = redactSecrets(String(msg), allSecretsToRedact());
+            job.error = codexFatalError;
             pushJobEvent(job, 'error', 'Codex 失败', job.error);
           }
           emitChanged(false);
@@ -2743,12 +2747,13 @@ export function createExtSubagentManager({
             finish('aborted', job.error || '用户手动中止');
             return;
           }
-          if ((code === 0 || sawFinal) && !job.error) {
+          if ((code === 0 || sawFinal) && !codexFatalError) {
+            job.error = '';
             const cPct = computeCacheHitPct(job.usage);
             pushJobEvent(job, 'status', '执行完成', `总计 ${job.usage.totalTokens} tok (输入缓存 ${cPct}% · ${job.usage.cacheReadTokens}/${computePromptTokens(job.usage)})`);
             finish('completed');
           } else {
-            const fallbackErr = job.error || redactSecrets(stderrBuf.trim().split(/\r?\n/).slice(-3).join(' | '), allSecretsToRedact()) || `Codex 异常退出 (exit ${code})`;
+            const fallbackErr = codexFatalError || job.error || codexItemWarning || redactSecrets(stderrBuf.trim().split(/\r?\n/).slice(-3).join(' | '), allSecretsToRedact()) || `Codex 异常退出 (exit ${code})`;
             pushJobEvent(job, 'error', `失败 (exit ${code})`, fallbackErr);
             finish('error', fallbackErr);
           }

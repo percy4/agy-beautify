@@ -1227,7 +1227,7 @@ function renderExtSubagent(data) {
   }
   if (codexSum) {
     codexSum.innerHTML = codexDet.installed
-      ? ('✓ 路径：<code>' + escText(codexDet.displayPath) + '</code> · 登录态：' + (codexDet.hasAuthFile ? '✓ 已检测到 ~/.codex/auth.json' : (codexDet.hasEnvApiKey ? '✓ OPENAI_API_KEY' : '⚠ 未检测到登录，请先在终端运行 codex login')))
+      ? ('✓ 路径：<code>' + escText(codexDet.displayPath) + '</code> · 登录态：' + (codexDet.hasAuthFile ? '✓ 已检测到 ~/.codex/auth.json' : (codexDet.hasEnvApiKey ? '✓ OPENAI_API_KEY' : (codexDet.hasCustomProviderAuth ? '✓ 已检测到 ~/.codex/config.toml 自定义中转站' : '⚠ 未检测到登录，请先在终端运行 codex login'))))
       : '未自动检测到本机 <code>codex</code> CLI，请先安装或填写可执行文件路径。';
   }
   const inpCodexPath = document.getElementById('inpExtCodexPath');

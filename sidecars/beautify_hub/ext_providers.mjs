@@ -581,11 +581,17 @@ export function detectCodexCli({ customPath = '', home = homedir(), env = proces
   const hasEnvApiKey = Boolean(String(env.OPENAI_API_KEY || '').trim());
 
   let configuredModel = '';
+  let hasCustomProviderAuth = false;
   if (existsSync(configFile)) {
     try {
       const txt = readFileSync(configFile, 'utf8');
       const m = /^\s*model\s*=\s*["']([^"']+)["']/m.exec(txt);
       if (m && /^[a-zA-Z0-9._:/-]{1,96}$/.test(m[1])) configuredModel = m[1].trim();
+      const noOpenAiAuth = /^\s*requires_openai_auth\s*=\s*false\b/m.test(txt);
+      const hasBearerToken = /^\s*experimental_bearer_token\s*=\s*["'][^"']+["']/m.test(txt);
+      const envKeyMatch = /^\s*env_key\s*=\s*["']([A-Za-z_][A-Za-z0-9_]*)["']/m.exec(txt);
+      const hasCustomEnvKey = Boolean(envKeyMatch && String(env[envKeyMatch[1]] || '').trim());
+      hasCustomProviderAuth = Boolean(noOpenAiAuth || hasBearerToken || hasCustomEnvKey);
     } catch {}
   }
 
@@ -632,9 +638,33 @@ export function detectCodexCli({ customPath = '', home = homedir(), env = proces
     codexHome,
     hasAuthFile,
     hasEnvApiKey,
+    hasCustomProviderAuth,
     configuredModel,
-    authReadyHint: Boolean(hasAuthFile || hasEnvApiKey),
+    authReadyHint: Boolean(hasAuthFile || hasEnvApiKey || hasCustomProviderAuth),
   };
+}
+
+function resolveNativeCodexExeFromNpmBin(binPath, arch = process.arch) {
+  const target = arch === 'x64'
+    ? { pkg: '@openai/codex-win32-x64', triple: 'x86_64-pc-windows-msvc' }
+    : (arch === 'arm64'
+      ? { pkg: '@openai/codex-win32-arm64', triple: 'aarch64-pc-windows-msvc' }
+      : null);
+  if (!target) return null;
+  const npmRoot = dirname(binPath);
+  const codexPkgRoot = join(npmRoot, 'node_modules', '@openai', 'codex');
+  const pkgParts = target.pkg.split('/');
+  const candidates = [
+    join(codexPkgRoot, 'node_modules', ...pkgParts, 'vendor', target.triple, 'bin', 'codex.exe'),
+    join(npmRoot, 'node_modules', ...pkgParts, 'vendor', target.triple, 'bin', 'codex.exe'),
+    join(codexPkgRoot, 'vendor', target.triple, 'bin', 'codex.exe'),
+  ];
+  for (const exePath of candidates) {
+    if (existsSync(exePath)) {
+      return { exePath, codexPkgRoot };
+    }
+  }
+  return null;
 }
 
 export function buildCodexSpawnSpec({
@@ -675,7 +705,22 @@ export function buildCodexSpawnSpec({
   const bin = detected.binPath;
   const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
   if (isWinCmd) {
-    // Prefer direct node invocation of npm-installed @openai/codex JS entry to avoid cmd.exe quoting issues
+    // Prefer direct native codex.exe so Windows does not pop a console window via codex.js stdio:inherit
+    const nativeInfo = resolveNativeCodexExeFromNpmBin(bin);
+    if (nativeInfo) {
+      return {
+        command: nativeInfo.exePath,
+        args,
+        env: {
+          ...env,
+          CODEX_MANAGED_BY_NPM: '1',
+          CODEX_MANAGED_PACKAGE_ROOT: nativeInfo.codexPkgRoot,
+        },
+        shell: false,
+        windowsHide: true,
+      };
+    }
+    // Fallback: direct node invocation of npm-installed @openai/codex JS entry to avoid cmd.exe quoting issues
     const npmEntry = join(dirname(bin), 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
     if (existsSync(npmEntry)) {
       return {
